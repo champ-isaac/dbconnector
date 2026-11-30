@@ -4,7 +4,9 @@ package tests
 
 import (
 	"context"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/champ-isaac/dbconnector/abstract"
 	"github.com/champ-isaac/dbconnector/factory"
@@ -152,4 +154,50 @@ func TestTransferBalanceInSql_InPostgres_SameAccountKeepsBalance(t *testing.T) {
 
 	require.NoError(t, err)
 	assertSqlBalance(t, store, id, "200.50")
+}
+
+// Several goroutines move money from the same sender to the same receiver at once. Each
+// transfer locks the sender row first, so they queue up and none of them deadlocks (opposite
+// directions would take the two row locks in opposite order, and PostgreSQL aborts one of
+// them with a deadlock error). Every transfer must succeed, the total must not move, and each
+// account must change by exactly the sum of the transfers.
+func TestTransferBalanceInSql_InPostgres_ParallelTransfersConserveTotal(t *testing.T) {
+	store, cmd := sqlTransferFixture(t)
+	const (
+		workers = 8
+		rounds  = 5
+		start   = 1000.0
+		amount  = 1.0 // whole numbers, so the expected balances are exact
+	)
+	from := seedSqlAccount(t, store, start)
+	to := seedSqlAccount(t, store, start)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	var (
+		mu   sync.Mutex
+		errs []error
+		wg   sync.WaitGroup
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < rounds; i++ {
+				if err := TransferBalanceInSql(cmd, ctx, from, to, amount); err != nil {
+					mu.Lock()
+					errs = append(errs, err)
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	require.Empty(t, errs, "every parallel transfer must succeed")
+	moved := workers * rounds * amount
+	assertSqlBalance(t, store, from, "960.00")
+	assertSqlBalance(t, store, to, "1040.00")
+	total := sqlBalanceOf(t, store, from).Add(sqlBalanceOf(t, store, to))
+	assert.True(t, decimal.NewFromFloat(2*start).Equal(total), "the total is unchanged, got %s (moved %v)", total, moved)
 }
